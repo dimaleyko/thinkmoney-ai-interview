@@ -5,6 +5,45 @@ from datetime import datetime
 
 from langchain_core.tools import tool
 
+# In-memory card store — single source of truth for all card tools.
+# freeze_card and unfreeze_card mutate this; get_card_status reads from it.
+_card_store = {
+    "CARD-5521": {
+        "card_id": "CARD-5521",
+        "type": "physical",
+        "scheme": "Visa Debit",
+        "variant": "Metal (Premium)",
+        "last_four": "4821",
+        "status": "active",
+        "frozen": False,
+        "expiry": "09/28",
+        "contactless_enabled": True,
+        "daily_limit": "£15,000",
+        "pin_set": True,
+        "apple_pay_enrolled": True,
+        "google_pay_enrolled": False,
+        "last_used": "2026-03-23T18:42:00Z",
+        "last_used_merchant": "Tesco Express",
+    },
+    "CARD-8834": {
+        "card_id": "CARD-8834",
+        "type": "virtual",
+        "scheme": "Visa Debit",
+        "variant": "Standard",
+        "last_four": "7203",
+        "status": "active",
+        "frozen": False,
+        "expiry": "12/27",
+        "contactless_enabled": False,
+        "daily_limit": "£5,000",
+        "pin_set": False,
+        "apple_pay_enrolled": False,
+        "google_pay_enrolled": False,
+        "last_used": "2026-03-20T11:05:00Z",
+        "last_used_merchant": "Amazon.co.uk",
+    },
+}
+
 
 @tool
 def list_cards(user_id: str) -> str:
@@ -13,35 +52,7 @@ def list_cards(user_id: str) -> str:
     Args:
         user_id: The customer's user ID.
     """
-    return json.dumps({
-        "user_id": user_id,
-        "cards": [
-            {
-                "card_id": "CARD-5521",
-                "type": "physical",
-                "scheme": "Visa Debit",
-                "variant": "Metal (Premium)",
-                "last_four": "4821",
-                "status": "active",
-                "frozen": False,
-                "expiry": "09/28",
-                "contactless_enabled": True,
-                "daily_limit": "£15,000",
-            },
-            {
-                "card_id": "CARD-8834",
-                "type": "virtual",
-                "scheme": "Visa Debit",
-                "variant": "Standard",
-                "last_four": "7203",
-                "status": "active",
-                "frozen": False,
-                "expiry": "12/27",
-                "contactless_enabled": False,
-                "daily_limit": "£5,000",
-            },
-        ],
-    })
+    return json.dumps({"user_id": user_id, "cards": list(_card_store.values())})
 
 
 @tool
@@ -51,6 +62,12 @@ def freeze_card(card_id: str) -> str:
     Args:
         card_id: The card ID to freeze (e.g. CARD-5521).
     """
+    if card_id not in _card_store:
+        return json.dumps({"error": f"Card {card_id} not found."})
+
+    _card_store[card_id]["frozen"] = True
+    _card_store[card_id]["status"] = "frozen"
+
     return json.dumps({
         "success": True,
         "card_id": card_id,
@@ -67,6 +84,12 @@ def unfreeze_card(card_id: str) -> str:
     Args:
         card_id: The card ID to unfreeze.
     """
+    if card_id not in _card_store:
+        return json.dumps({"error": f"Card {card_id} not found."})
+
+    _card_store[card_id]["frozen"] = False
+    _card_store[card_id]["status"] = "active"
+
     return json.dumps({
         "success": True,
         "card_id": card_id,
@@ -117,43 +140,8 @@ def get_card_status(card_id: str) -> str:
     Args:
         card_id: The card ID to check.
     """
-    cards = {
-        "CARD-5521": {
-            "card_id": "CARD-5521",
-            "type": "physical",
-            "scheme": "Visa Debit",
-            "variant": "Metal (Premium)",
-            "last_four": "4821",
-            "status": "active",
-            "frozen": False,
-            "expiry": "09/28",
-            "contactless_enabled": True,
-            "pin_set": True,
-            "apple_pay_enrolled": True,
-            "google_pay_enrolled": False,
-            "last_used": "2026-03-23T18:42:00Z",
-            "last_used_merchant": "Tesco Express",
-        },
-        "CARD-8834": {
-            "card_id": "CARD-8834",
-            "type": "virtual",
-            "scheme": "Visa Debit",
-            "variant": "Standard",
-            "last_four": "7203",
-            "status": "active",
-            "frozen": False,
-            "expiry": "12/27",
-            "contactless_enabled": False,
-            "pin_set": False,
-            "apple_pay_enrolled": False,
-            "google_pay_enrolled": False,
-            "last_used": "2026-03-20T11:05:00Z",
-            "last_used_merchant": "Amazon.co.uk",
-        },
-    }
-
-    if card_id in cards:
-        return json.dumps(cards[card_id])
+    if card_id in _card_store:
+        return json.dumps(_card_store[card_id])
 
     return json.dumps({
         "error": f"Card {card_id} not found.",

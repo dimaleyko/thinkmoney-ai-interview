@@ -36,6 +36,7 @@ from src.tools.kyc import (
     submit_document,
     get_account_restrictions,
 )
+from src.tools.handoff import complete_and_return
 
 # Grouped tool lists for binding to sub-agents
 ACCOUNT_TOOLS = [get_account_details, get_account_limits, update_contact_info, get_account_status]

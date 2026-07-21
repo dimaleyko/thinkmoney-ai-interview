@@ -9,12 +9,18 @@ class AgentState(TypedDict):
     """State schema shared across all agent nodes in the graph.
 
     Attributes:
-        messages: Conversation message history (auto-appended via add_messages reducer).
+        messages: Triage-level conversation history — human messages, triage AI
+            responses, and clean summaries from sub-agents. Never contains
+            sub-agent internal tool calls.
+        card_messages: Card agent scratchpad — internal tool calls and responses
+            used only by the card agent and its nodes. Kept separate so triage
+            never sees card tool calls in its history.
         current_agent: Name of the currently active agent node.
         user_info: Mock customer context (user_id, name, account_id, etc.).
     """
 
     messages: Annotated[list, add_messages]
+    card_messages: Annotated[list, add_messages]
     current_agent: str
     user_info: dict
 

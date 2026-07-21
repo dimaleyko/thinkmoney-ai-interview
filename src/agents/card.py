@@ -5,11 +5,11 @@ triage agent's route_to_agent tool. Destructive actions (freeze) are confirmed
 at the graph level via a LangGraph interrupt before execution.
 """
 
-from langchain_core.messages import SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.types import interrupt
 
-from src.tools import CARD_TOOLS
+from src.tools import CARD_TOOLS, complete_and_return
 
 
 @tool
@@ -60,7 +60,7 @@ def create_card_node(llm):
         A callable node function compatible with StateGraph.add_node().
     """
     tools = [t for t in CARD_TOOLS if t.name != "order_replacement_card"]
-    llm_with_tools = llm.bind_tools(tools + [ask_customer])
+    llm_with_tools = llm.bind_tools(tools + [ask_customer, complete_and_return], tool_choice="any")
 
     def card_node(state):
         user_info = state.get("user_info", {})
@@ -74,14 +74,73 @@ def create_card_node(llm):
                 user_id=user_id,
             )
         )
-        messages = state["messages"]
-        extra = []
-        last = messages[-1]
-        if hasattr(last, "tool_calls") and last.tool_calls:
-            for tc in last.tool_calls:
-                extra.append(ToolMessage(content="Routed to card agent.", tool_call_id=tc["id"]))
 
-        response = llm_with_tools.invoke([system] + messages + extra)
-        return {"messages": extra + [response], "current_agent": "card"}
+        # Resolve the triage routing tool call in shared messages (first entry only).
+        # On subsequent entries the last shared message is already a ToolMessage
+        # with no tool_calls, so this produces nothing.
+        triage_resolution = []
+        last_shared = state["messages"][-1]
+        if hasattr(last_shared, "tool_calls") and last_shared.tool_calls:
+            for tc in last_shared.tool_calls:
+                triage_resolution.append(
+                    ToolMessage(content="Routed to card agent.", tool_call_id=tc["id"])
+                )
+
+        # Sync human messages from shared state into the card scratchpad.
+        # On first entry card_messages is empty, so all human messages are new.
+        # On re-entry (triage re-routed after a new user message), detect any
+        # human messages in state["messages"] not yet in card_messages and
+        # append them so the card agent always has the latest context.
+        card_messages = list(state.get("card_messages") or [])
+        all_human = [m for m in state["messages"] if isinstance(m, HumanMessage)]
+        human_in_card = sum(1 for m in card_messages if isinstance(m, HumanMessage))
+        new_humans = all_human[human_in_card:]
+        card_messages = card_messages + new_humans
+
+        response = llm_with_tools.invoke([system] + card_messages)
+
+        # Check whether the LLM called complete_and_return, signalling it is done.
+        complete_and_return_call = next(
+            (tc for tc in response.tool_calls if tc["name"] == "complete_and_return"),
+            None,
+        )
+
+        if complete_and_return_call:
+            # Done — build the shared message sequence so triage has clear signals:
+            #   response (AIMessage with tool_calls, hidden from user by display loop)
+            #   handoff_result (ToolMessage announcing completion, visible to triage)
+            #   AIMessage(final_message) (shown to user)
+            # card_messages gets its own ToolMessage with the actual final_message
+            # content to keep the scratchpad human-readable for the card agent.
+            final_message = complete_and_return_call["args"].get("message", "")
+            handoff_result = ToolMessage(
+                content="Card agent completed and returned control to triage.",
+                tool_call_id=complete_and_return_call["id"],
+            )
+            card_tool_result = ToolMessage(
+                content=final_message,
+                tool_call_id=complete_and_return_call["id"],
+            )
+            return {
+                "messages": triage_resolution + [response, handoff_result, AIMessage(content=final_message)],
+                "card_messages": new_humans + [response, card_tool_result],
+                "current_agent": "card",
+            }
+        elif response.tool_calls:
+            # Still working — append new humans + response to scratchpad.
+            # Resolve triage routing in shared messages (no-op after first entry).
+            return {
+                "messages": triage_resolution,
+                "card_messages": new_humans + [response],
+                "current_agent": "card",
+            }
+        else:
+            # Done — write the card agent's final response to shared messages as
+            # a clean summary so triage has context on the next turn.
+            return {
+                "messages": triage_resolution + [AIMessage(content=response.content)],
+                "card_messages": new_humans + [response],
+                "current_agent": "card",
+            }
 
     return card_node

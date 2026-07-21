@@ -107,7 +107,6 @@ def main():
     config = {"configurable": {"thread_id": "1"}}
     is_interrupted = False
     first_message = True
-    prev_message_count = 0
 
     while True:
         try:
@@ -142,35 +141,19 @@ def main():
             input_for_graph = {"messages": [HumanMessage(content=user_input)]}
 
         # Stream graph execution for real-time visibility into agent activity.
-        # stream_mode="values" yields the full accumulated state after each node,
-        # so we can log events AND capture the final state in one pass.
-        final_state = None
-
+        # stream_mode="updates" yields {node_name: state_update} for each node as it
+        # runs, so the node name is always accurate and only changed fields are included.
         with console.status("[bold blue]Thinking...", spinner="dots"):
-            for state_snapshot in graph.stream(
+            for chunk in graph.stream(
                 input_for_graph,
                 config=config,
-                stream_mode="values",
+                stream_mode="updates",
             ):
-                # Determine which messages are new since last snapshot
-                all_messages = state_snapshot.get("messages", [])
-                new_messages = all_messages[prev_message_count:]
-                prev_message_count = len(all_messages)
+                for node_name, state_update in chunk.items():
+                    if isinstance(state_update, dict):
+                        _log_stream_event(console, node_name, state_update)
 
-                current_agent = state_snapshot.get("current_agent", "")
-
-                # Build a pseudo state_update for our logger
-                if new_messages:
-                    node_name = current_agent or "unknown"
-                    # Detect if these are tool result messages (from a _tools node)
-                    if new_messages and isinstance(new_messages[0], ToolMessage):
-                        node_name = f"{current_agent}_tools"
-
-                    _log_stream_event(console, node_name, {"messages": new_messages})
-
-                final_state = state_snapshot
-
-        # Check whether the graph paused mid-execution due to an interrupt
+        # Get final state and check for interrupts in one call
         graph_state = graph.get_state(config)
         all_interrupts = [
             intr
@@ -181,24 +164,20 @@ def main():
         if all_interrupts:
             # Graph is waiting for customer confirmation — display the interrupt message
             is_interrupted = True
-            if final_state:
-                prev_message_count = len(final_state.get("messages", []))
             console.print(f"\n[bold blue]thinkmoney:[/] {all_interrupts[0].value}")
         else:
             # Normal completion — find and display the last AI response
             is_interrupted = False
-            if final_state:
-                prev_message_count = len(final_state.get("messages", []))
-
-                for msg in reversed(final_state["messages"]):
-                    if isinstance(msg, AIMessage) and msg.content and not msg.tool_calls:
+            final_messages = graph_state.values.get("messages", [])
+            for msg in reversed(final_messages):
+                if isinstance(msg, AIMessage) and msg.content and not msg.tool_calls:
+                    console.print(f"\n[bold blue]thinkmoney:[/] {msg.content}")
+                    break
+            else:
+                for msg in reversed(final_messages):
+                    if isinstance(msg, AIMessage) and msg.content:
                         console.print(f"\n[bold blue]thinkmoney:[/] {msg.content}")
                         break
-                else:
-                    for msg in reversed(final_state["messages"]):
-                        if isinstance(msg, AIMessage) and msg.content:
-                            console.print(f"\n[bold blue]thinkmoney:[/] {msg.content}")
-                            break
 
 
 if __name__ == "__main__":

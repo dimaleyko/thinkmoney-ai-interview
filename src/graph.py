@@ -16,7 +16,7 @@ from src.models import AgentState
 from src.agents.guardrail import guardrail_node, check_guardrail, GUARDRAIL_REFUSAL
 from src.agents.triage import create_triage_node, TRIAGE_TOOLS
 from src.agents.card import create_card_node, ask_customer
-from src.tools import CARD_TOOLS
+from src.tools import CARD_TOOLS, complete_and_return
 from src.tools.cards import get_card_status
 
 
@@ -104,7 +104,7 @@ def _check_card_status(state: AgentState) -> dict:
     card is already in the requested state, short-circuiting the confirmation.
     Returns {} if the action is valid and should proceed to confirmation.
     """
-    last_message = state["messages"][-1]
+    last_message = state["card_messages"][-1]
 
     for tool_call in last_message.tool_calls:
         name = tool_call["name"]
@@ -116,13 +116,13 @@ def _check_card_status(state: AgentState) -> dict:
         already_frozen = status.get("frozen") is True
 
         if name == "freeze_card" and already_frozen:
-            return {"messages": [ToolMessage(
+            return {"card_messages": [ToolMessage(
                 content=f"Card {card_id} is already frozen. No action taken.",
                 tool_call_id=tool_call["id"],
             )]}
 
         if name == "unfreeze_card" and not already_frozen:
-            return {"messages": [ToolMessage(
+            return {"card_messages": [ToolMessage(
                 content=f"Card {card_id} is already active. No action taken.",
                 tool_call_id=tool_call["id"],
             )]}
@@ -137,7 +137,7 @@ def _route_from_check_card_status(state: AgentState) -> str:
     card agent so it can inform the customer. No new message means the action
     is valid and should proceed to the confirmation interrupt.
     """
-    last_message = state["messages"][-1]
+    last_message = state["card_messages"][-1]
 
     if isinstance(last_message, ToolMessage):
         return "card"
@@ -152,21 +152,24 @@ def _confirm_card_action(state: AgentState) -> dict:
     confirmation before freeze_card or unfreeze_card is executed. This enforces
     confirmation at the graph level rather than relying on LLM behaviour.
     """
-    last_message = state["messages"][-1]
+    last_message = state["card_messages"][-1]
 
     for tool_call in last_message.tool_calls:
         name = tool_call["name"]
         card_id = tool_call["args"].get("card_id", "unknown")
 
+        status = json.loads(get_card_status.invoke({"card_id": card_id}))
+        last_four = status.get("last_four", card_id)
+
         if name == "freeze_card":
             prompt = (
-                f"I'm about to freeze card {card_id}. This will block all transactions immediately. "
+                f"I'm about to freeze your card ending {last_four}. This will block all transactions immediately. "
                 f"Type 'yes' to confirm or 'no' to cancel."
             )
             cancel_msg = "Card freeze cancelled at customer's request."
         elif name == "unfreeze_card":
             prompt = (
-                f"I'm about to unfreeze card {card_id}. This will restore all transactions. "
+                f"I'm about to unfreeze your card ending {last_four}. This will restore all transactions. "
                 f"Type 'yes' to confirm or 'no' to cancel."
             )
             cancel_msg = "Card unfreeze cancelled at customer's request."
@@ -175,7 +178,7 @@ def _confirm_card_action(state: AgentState) -> dict:
 
         confirmed = interrupt(prompt)
         if confirmed.strip().lower() not in ("yes", "y"):
-            return {"messages": [ToolMessage(
+            return {"card_messages": [ToolMessage(
                 content=cancel_msg,
                 tool_call_id=tool_call["id"],
             )]}
@@ -186,19 +189,23 @@ def _confirm_card_action(state: AgentState) -> dict:
 def _route_from_card(state: AgentState) -> str:
     """Route after the card agent responds.
 
-    Destructive actions (freeze) go to the confirmation interrupt node.
+    Destructive actions (freeze/unfreeze) go to the status check node.
     Other tool calls go directly to card_tools.
-    No tool calls means the agent is done — return to triage.
+    No tool calls means the agent is done — end the graph execution.
+    The next user message will resume from the entry point naturally.
     """
-    last_message = state["messages"][-1]
+    last_message = state["card_messages"][-1]
 
     if hasattr(last_message, "tool_calls") and last_message.tool_calls:
+        for tool_call in last_message.tool_calls:
+            if tool_call["name"] == "complete_and_return":
+                return "triage"
         for tool_call in last_message.tool_calls:
             if tool_call["name"] in ("freeze_card", "unfreeze_card"):
                 return "check_card_status"
         return "card_tools"
 
-    return "triage"
+    return END
 
 
 def _route_from_confirm(state: AgentState) -> str:
@@ -207,7 +214,7 @@ def _route_from_confirm(state: AgentState) -> str:
     If the customer cancelled, route back to the card agent so it can respond.
     Otherwise proceed to card_tools to execute the confirmed action.
     """
-    last_message = state["messages"][-1]
+    last_message = state["card_messages"][-1]
 
     if isinstance(last_message, ToolMessage) and "cancelled" in last_message.content.lower():
         return "card"
@@ -253,7 +260,7 @@ def build_graph(llm):
 
     # --- Card agent ---
     graph.add_node("card", create_card_node(llm))
-    graph.add_node("card_tools", ToolNode(CARD_TOOLS + [ask_customer]))
+    graph.add_node("card_tools", ToolNode(CARD_TOOLS + [ask_customer], messages_key="card_messages"))
     graph.add_node("check_card_status", _check_card_status)
     graph.add_node("confirm_card_action", _confirm_card_action)
 

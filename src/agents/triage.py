@@ -73,6 +73,7 @@ Routing guidelines:
 - Be friendly, professional, and concise
 
 The customer's name is {user_name}. Address them by their first name.
+The customer's user ID is {user_id}. Pass this to tools that require it.
 """
 
 _NO_AGENTS_SECTION = """Currently, no specialist agents are available. You can only answer general questions \
@@ -86,7 +87,7 @@ _AGENTS_HEADER = """Available specialist agents:
 Only route to agents listed above. Do not route to agents that are not listed."""
 
 
-def _build_system_prompt(user_name: str, available_agents: dict[str, str] | None = None) -> str:
+def _build_system_prompt(user_name: str, user_id: str, available_agents: dict[str, str] | None = None) -> str:
     """Build the triage system prompt with dynamic agent availability."""
     if available_agents:
         agent_lines = "\n".join(
@@ -99,6 +100,7 @@ def _build_system_prompt(user_name: str, available_agents: dict[str, str] | None
     return _TRIAGE_BASE_PROMPT.format(
         available_agents_section=agents_section,
         user_name=user_name,
+        user_id=user_id,
     )
 
 
@@ -122,11 +124,13 @@ def create_triage_node(llm, available_agents: dict[str, str] | None = None):
     llm_with_tools = llm.bind_tools(TRIAGE_TOOLS)
 
     def triage_node(state):
-        user_name = state.get("user_info", {}).get("name", "Customer")
+        user_info = state.get("user_info", {})
+        user_name = user_info.get("name", "Customer")
         first_name = user_name.split()[0] if user_name else "Customer"
+        user_id = user_info.get("user_id", "")
 
         system = SystemMessage(
-            content=_build_system_prompt(first_name, available_agents)
+            content=_build_system_prompt(first_name, user_id, available_agents)
         )
         messages = [system] + state["messages"]
         response = llm_with_tools.invoke(messages)

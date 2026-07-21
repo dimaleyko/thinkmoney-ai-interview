@@ -42,8 +42,22 @@ def get_llm(provider: str, model: str | None = None):
                 )
             return ChatOllama(model=model or "gpt-oss:20b", temperature=0)
 
+        case "bedrock":
+            try:
+                from langchain_aws import ChatBedrock
+            except ImportError:
+                raise ImportError(
+                    "Install langchain-aws to use the Bedrock provider: "
+                    "uv add langchain-aws"
+                )
+            return ChatBedrock(
+                model_id=model or "eu.anthropic.claude-haiku-4-5-20251001-v1:0",
+                region_name="eu-central-1",
+                temperature=0,
+            )
+
         case _:
             raise ValueError(
                 f"Unknown provider '{provider}'. "
-                "Supported providers: ollama, openai, anthropic"
+                "Supported providers: ollama, openai, anthropic, bedrock"
             )

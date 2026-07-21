@@ -4,11 +4,13 @@ import argparse
 import sys
 
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
+from langgraph.types import Command
 from rich.console import Console
 from rich.panel import Panel
 
 from src.config import get_llm
 from src.graph import build_graph
+from src.agents.guardrail import check_guardrail, GUARDRAIL_REFUSAL
 from src.models import MOCK_USER
 
 
@@ -69,13 +71,13 @@ def main():
     parser.add_argument(
         "--provider",
         required=True,
-        choices=["ollama", "openai", "anthropic"],
+        choices=["ollama", "openai", "anthropic", "bedrock"],
         help="LLM provider to use",
     )
     parser.add_argument(
         "--model",
         default=None,
-        help="Model name override (defaults: ollama=gpt-oss:20b, openai=gpt-4o-mini, anthropic=claude-haiku-4-5-20251001)",
+        help="Model name override (defaults: ollama=gpt-oss:20b, openai=gpt-4o-mini, anthropic=claude-haiku-4-5-20251001, bedrock=eu.anthropic.claude-haiku-4-5-20251001-v1:0)",
     )
     args = parser.parse_args()
 
@@ -101,7 +103,11 @@ def main():
         )
     )
 
-    conversation_messages = []
+    # Thread ID scopes this conversation in the checkpointer, enabling interrupt/resume
+    config = {"configurable": {"thread_id": "1"}}
+    is_interrupted = False
+    first_message = True
+    prev_message_count = 0
 
     while True:
         try:
@@ -116,22 +122,34 @@ def main():
             console.print("[dim]Goodbye![/]")
             break
 
-        conversation_messages.append(HumanMessage(content=user_input))
+        # Build the input for this graph invocation:
+        # - If resuming from an interrupt, pass Command(resume=...) with the user's response
+        # - On the first message, initialise the full state
+        # - On subsequent messages, pass only the new human message (checkpointer holds the rest)
+        if is_interrupted:
+            if check_guardrail(user_input):
+                console.print(f"\n[bold blue]thinkmoney:[/] {GUARDRAIL_REFUSAL}")
+                continue
+            input_for_graph = Command(resume=user_input)
+        elif first_message:
+            input_for_graph = {
+                "messages": [HumanMessage(content=user_input)],
+                "user_info": MOCK_USER,
+                "current_agent": "triage",
+            }
+            first_message = False
+        else:
+            input_for_graph = {"messages": [HumanMessage(content=user_input)]}
 
         # Stream graph execution for real-time visibility into agent activity.
         # stream_mode="values" yields the full accumulated state after each node,
         # so we can log events AND capture the final state in one pass.
         final_state = None
-        # Start counting from current message length so we only log NEW messages
-        prev_message_count = len(conversation_messages)
 
         with console.status("[bold blue]Thinking...", spinner="dots"):
             for state_snapshot in graph.stream(
-                {
-                    "messages": conversation_messages,
-                    "user_info": MOCK_USER,
-                    "current_agent": "triage",
-                },
+                input_for_graph,
+                config=config,
                 stream_mode="values",
             ):
                 # Determine which messages are new since last snapshot
@@ -152,19 +170,35 @@ def main():
 
                 final_state = state_snapshot
 
-        if final_state:
-            conversation_messages = final_state["messages"]
+        # Check whether the graph paused mid-execution due to an interrupt
+        graph_state = graph.get_state(config)
+        all_interrupts = [
+            intr
+            for task in graph_state.tasks
+            for intr in task.interrupts
+        ]
 
-            # Find the last AI message with content to display
-            for msg in reversed(final_state["messages"]):
-                if isinstance(msg, AIMessage) and msg.content and not msg.tool_calls:
-                    console.print(f"\n[bold blue]thinkmoney:[/] {msg.content}")
-                    break
-            else:
+        if all_interrupts:
+            # Graph is waiting for customer confirmation — display the interrupt message
+            is_interrupted = True
+            if final_state:
+                prev_message_count = len(final_state.get("messages", []))
+            console.print(f"\n[bold blue]thinkmoney:[/] {all_interrupts[0].value}")
+        else:
+            # Normal completion — find and display the last AI response
+            is_interrupted = False
+            if final_state:
+                prev_message_count = len(final_state.get("messages", []))
+
                 for msg in reversed(final_state["messages"]):
-                    if isinstance(msg, AIMessage) and msg.content:
+                    if isinstance(msg, AIMessage) and msg.content and not msg.tool_calls:
                         console.print(f"\n[bold blue]thinkmoney:[/] {msg.content}")
                         break
+                else:
+                    for msg in reversed(final_state["messages"]):
+                        if isinstance(msg, AIMessage) and msg.content:
+                            console.print(f"\n[bold blue]thinkmoney:[/] {msg.content}")
+                            break
 
 
 if __name__ == "__main__":
